@@ -1,0 +1,216 @@
+# TLS Version, Cipher, and Key Exchange Telemetry iRule with CPU-Based Sampling
+# Adapted from F5 Insight irule_application_telemetry_using_publisher.tcl
+
+when RULE_INIT {
+    # Enable/disable HSL (1=on, 0=off - if off, logs locally via log local0.)
+    set static::use_hsl 0
+
+    # HSL Configuration - USING PUBLISHER
+    set static::hsl_publisher "/Common/f5insight_publisher"
+    set static::bigip_hostname [info hostname]
+
+    # Sampling Configuration (Percentages: 0-100)
+    set static::normal_sample_rate 100
+    set static::reduced_sample_rate 10
+    set static::critical_sample_rate 5
+
+    # CPU Monitoring Thresholds (Percentages: 0-100)
+    set static::high_cpu_threshold 50
+    set static::critical_cpu_threshold 70
+
+    # CPU Smoothing Configuration
+    set static::cpu_history_size 2
+    set static::cpu_table_timeout 15
+    set static::cpu_update_percent 2
+    set static::cpu_check_percent 5
+
+    # Debug/Logging Configuration
+    set static::debug_logging 0
+    set static::debug_log_percent 100
+    set static::debug_vs_list {
+        "/Common/accounts_receivable_https_vs"
+    }
+
+    # Syslog Configuration (RFC 5424 Structured Data)
+    set static::syslog_facility 16
+    set static::syslog_app_name "f5-tls-telemetry"
+}
+
+when CLIENT_ACCEPTED {
+    # Open HSL connection using configured Log Publisher ONLY if use_hsl is enabled
+    if { $static::use_hsl } {
+        set my_hsl [HSL::open -publisher $static::hsl_publisher]
+    }
+
+    set client_ip [IP::client_addr]
+    set client_port [TCP::client_port]
+    set vs_name [virtual name]
+    set conn_start [clock clicks -milliseconds]
+
+    # Per-Virtual Server Debug Check
+    set debug_this_vs 0
+    if { $static::debug_logging } {
+        if { [lsearch -exact $static::debug_vs_list $vs_name] >= 0 } {
+            set debug_this_vs 1
+        }
+    }
+
+    # --- CPU Monitoring with Multi-TMM Smoothing ---
+    set current_time [clock clicks -milliseconds]
+    set tmm_id [TMM::cmp_unit]
+    set tmm_count [TMM::cmp_count]
+
+    # 1. Probabilistic TMM CPU Slot Update (2% of connections)
+    if { [expr {rand() * 100}] < $static::cpu_update_percent } {
+        set tmm_cpu [cpu usage 1min]
+        set slot [expr {($current_time / 2000) % $static::cpu_history_size}]
+        table set -subtable "otel_tmm_cpu_history" "tmm_${tmm_id}_slot_${slot}" $tmm_cpu $static::cpu_table_timeout
+    }
+
+    # 2. Calculate Smoothed Device-Wide CPU Average (5% of connections)
+    if { [expr {rand() * 100}] < $static::cpu_check_percent } {
+        set total_cpu 0
+        set sample_count 0
+
+        for {set t 0} {$t < $tmm_count} {incr t} {
+            for {set s 0} {$s < $static::cpu_history_size} {incr s} {
+                set cpu_val [table lookup -notouch -subtable "otel_tmm_cpu_history" "tmm_${t}_slot_${s}"]
+                if { $cpu_val ne "" } {
+                    set total_cpu [expr {$total_cpu + $cpu_val}]
+                    incr sample_count
+                }
+            }
+        }
+
+        if { $sample_count > 0 } {
+            set cpu_average [expr {$total_cpu / $sample_count}]
+        } else {
+            set cpu_average [cpu usage 1min]
+        }
+
+        # Cache computed average globally to prevent subtable table bloat under high unique-IP churn
+        table set -subtable "otel_conn_cpu_cache" "device_cpu_avg" $cpu_average 60
+    } else {
+        # 3. Fast-Path Cache Lookup (95% of connections)
+        set cpu_average [table lookup -notouch -subtable "otel_conn_cpu_cache" "device_cpu_avg"]
+        if { $cpu_average eq "" } {
+            set cpu_average [cpu usage 1min]
+        }
+    }
+}
+
+when CLIENTSSL_CLIENTHELLO {
+    # --- Stage 1: Baseline Sampling Decision ---
+    set sample_conn 0
+    if { [expr {rand() * 100}] > $static::normal_sample_rate } {
+        if { $debug_this_vs && [expr {rand() * 100}] < $static::debug_log_percent } {
+            log local0. "TLS_TELEMETRY: SAMPLING_SKIP: Skipping ClientHello from $client_ip on $vs_name (not sampled)"
+        }
+        return
+    }
+
+    # --- Stage 2: Device Utilization Throttling Decision ---
+    if { [info exists cpu_average] } {
+        if { $cpu_average >= $static::critical_cpu_threshold } {
+            set current_sample_rate $static::critical_sample_rate
+            set cpu_state "CRITICAL"
+            if { [expr {rand() * 100}] > $current_sample_rate } {
+                return
+            }
+        } elseif { $cpu_average >= $static::high_cpu_threshold } {
+            set current_sample_rate $static::reduced_sample_rate
+            set cpu_state "HIGH"
+            if { [expr {rand() * 100}] > $current_sample_rate } {
+                return
+            }
+        } else {
+            set current_sample_rate $static::normal_sample_rate
+            set cpu_state "NORMAL"
+        }
+    } else {
+        set current_sample_rate $static::normal_sample_rate
+        set cpu_state "UNKNOWN"
+        set cpu_average 0
+    }
+
+    set sample_conn 1
+
+    # --- Capture PQC / ECDHE Groups ---
+    set pqc_list {}
+    if { [SSL::extensions exists -type 10] } {
+        set sg [SSL::extensions -type 10]
+        if { [binary scan $sg @6S* groups] == 1 } {
+            foreach g $groups {
+                set gid [expr {$g & 0xFFFF}]
+                switch -exact -- $gid {
+                    4588  { lappend pqc_list "X25519MLKEM768" }
+                    4587  { lappend pqc_list "SecP256r1MLKEM768" }
+                    25497 { lappend pqc_list "X25519Kyber768Draft" }
+                    29    { lappend pqc_list "X25519" }
+                    23    { lappend pqc_list "secp256r1" }
+                }
+            }
+        }
+    }
+
+    set pqc_offered [join $pqc_list " "]
+    if { $debug_this_vs } {
+        log local0.info "CLIENTHELLO Received: $pqc_offered"
+    }
+}
+
+
+when CLIENTSSL_HANDSHAKE {
+    if { ![info exists sample_conn] || !$sample_conn } {
+        return
+    }
+
+    # --- Stage 3: Collect TLS Version, Cipher, & Key Exchange Metrics ---
+    set ssl_duration [expr {[clock clicks -milliseconds] - $conn_start}]
+    set tls_version [SSL::cipher version]
+    set tls_cipher [SSL::cipher name]
+    set tls_bits [SSL::cipher bits]
+ 
+    # Format RFC 5424 Syslog Message with F5 Enterprise ID (12276)
+    # Severity 6 (Informational) -> Priority = facility * 8 + 6
+    set severity 6
+    set priority [expr {$static::syslog_facility * 8 + $severity}]
+    set timestamp "[clock format [clock seconds] -format "%Y-%m-%dT%H:%M:%S" -gmt true]Z"
+
+    set sd_block "<${priority}>1 ${timestamp} ${static::bigip_hostname} ${static::syslog_app_name} - tls-metrics \[F5@12276"
+    append sd_block " bigip_hostname=\"$static::bigip_hostname\""
+    append sd_block " vs_name=\"[string map {| \\p} $vs_name]\""
+    append sd_block " client_ip=\"$client_ip\""
+    append sd_block " client_port=\"$client_port\""
+    append sd_block " tls_version=\"$tls_version\""
+    append sd_block " tls_cipher=\"$tls_cipher\""
+    append sd_block " tls_bits=\"$tls_bits\""
+    if { [info exists pqc_offered] } {
+        append sd_block " pqc_offered=\"$pqc_offered\""
+    }
+    append sd_block " ssl_ms=\"$ssl_duration\""
+    append sd_block " cpu_avg=\"$cpu_average\""
+    append sd_block " cpu_state=\"$cpu_state\""
+    append sd_block " sample_rate=\"$current_sample_rate\""
+    append sd_block "\]"
+
+    set syslog_msg "$sd_block tls-metrics"
+
+    # --- Stage 4: Transmit via HSL Publisher or Local Logging Fallback ---
+    switch -exact -- [expr { $static::use_hsl && [info exists my_hsl] }] {
+        "1" {
+            # Case 1: HSL is enabled and the publisher handle is successfully initialized
+            HSL::send $my_hsl $syslog_msg
+            if { $debug_this_vs && [expr {rand() * 100}] < $static::debug_log_percent } {
+                log local0. "TLS_TELEMETRY: HSL_SENT: [string length $syslog_msg] bytes to $static::hsl_publisher (CPU=${cpu_average}% State=${cpu_state})"
+            }
+        }
+        "0" -
+        default {
+            # Case 0/Default: HSL is disabled or failed to initialize -> Fallback to local0. (/var/log/ltm)
+            if { [expr {rand() * 100}] < $static::debug_log_percent } {
+                log local0.info "TLS_TELEMETRY: $syslog_msg"
+            }
+        }
+    }
+}
